@@ -1,0 +1,373 @@
+rules_version = '2';
+
+// ============================================================================
+// Axverse School Management System — Firestore Security Rules
+// ----------------------------------------------------------------------------
+// Principios:
+//  1. Identidad  : request.auth.uid debe existir y el documento users/{uid}
+//                  debe estar ACTIVE (nunca confiar solo en el token).
+//  2. Institución: todo dato institucional vive bajo schools/{schoolId}.
+//                  Un usuario solo accede a su schoolId (aislamiento).
+//  3. Rol        : el rol y los permisos se leen del documento del usuario
+//                  (fuente de verdad). Los roles privilegiados se asignan
+//                  únicamente desde el backend (Cloud Functions / Admin SDK).
+//  4. Permisos   : cada operación exige el permiso `modulo:accion`.
+//  5. Propiedad  : tutores y estudiantes solo ven sus propios registros.
+//
+// Escrituras de usuarios, roles, schools y auditoría están BLOQUEADAS para el
+// cliente: se realizan exclusivamente con Cloud Functions (Admin SDK), que
+// no pasa por estas reglas. El cliente nunca puede escalar privilegios.
+// ============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ------------------------------------------------------------------
+    // Helpers de identidad y autorización
+    // ------------------------------------------------------------------
+    function signedIn() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function uid() {
+      return request.auth.uid;
+    }
+
+    function currentUser() {
+      return get(/databases/$(database)/documents/users/$(uid()));
+    }
+
+    function userData() {
+      return currentUser().data;
+    }
+
+    function userRole() {
+      return userData().role;
+    }
+
+    function userSchool() {
+      return userData().schoolId;
+    }
+
+    function isActive() {
+      return signedIn() && userData().status == 'ACTIVE';
+    }
+
+    function isSuperAdmin() {
+      return isActive() && userRole() == 'SUPER_ADMIN';
+    }
+
+    function hasPermission(perm) {
+      return isActive() && (
+        userData().permissions.hasAny(['*']) ||
+        userData().permissions.hasAny([perm])
+      );
+    }
+
+    // El usuario pertenece a la institución (o es super admin global).
+    function inSchool(schoolId) {
+      return isSuperAdmin() || (isActive() && userSchool() == schoolId);
+    }
+
+    // ------------------------------------------------------------------
+    // Helpers de propiedad (tutores / estudiantes / docentes)
+    // ------------------------------------------------------------------
+    // El estudiante cuyo documento userId == uid() (auto-servicio).
+    function isSelfStudent(schoolId, studentId) {
+      return isActive()
+        && get(/databases/$(database)/documents/schools/$(schoolId)/students/$(studentId)).data.userId == uid();
+    }
+
+    // El tutor cuyo uid está en guardianIds del estudiante.
+    function isGuardianOf(schoolId, studentId) {
+      return isActive()
+        && get(/databases/$(database)/documents/schools/$(schoolId)/students/$(studentId)).data.guardianIds.hasAny([uid()]);
+    }
+
+    // El docente asignado a una sección (teacherAssignments).
+    function teachesSection(schoolId, sectionId) {
+      return isActive()
+        && get(/databases/$(database)/documents/schools/$(schoolId)/teacherAssignments/$(sectionId) + '_' + uid()).data.teacherUserId == uid();
+    }
+
+    // ==================================================================
+    // PERMISSIONS — catálogo de permisos (solo lectura, gestionado por backend)
+    // ==================================================================
+    match /permissions/{permissionId} {
+      allow read: if isActive();
+      allow write: if false;
+    }
+
+    // ==================================================================
+    // ROLES — catálogo de roles (lectura; escritura solo por backend)
+    // ==================================================================
+    match /roles/{roleId} {
+      allow read: if isActive() && (
+        resource.id == userData().roleId
+        || hasPermission('roles:read')
+        || (resource.data.schoolId == null || resource.data.schoolId == userSchool())
+      );
+      allow write: if false;
+    }
+
+    // ==================================================================
+    // USERS — gestionados por Cloud Functions; solo auto-perfil editable
+    // ==================================================================
+    match /users/{userId} {
+      allow read: if
+        isSuperAdmin()
+        || (isActive() && userId == uid())
+        || (isActive() && hasPermission('users:read') && resource.data.schoolId == userSchool());
+
+      // El cliente NO crea usuarios (invitación → backend).
+      allow create: if false;
+
+      // Solo el propio usuario puede editar campos de perfil no sensibles.
+      allow update: if isActive()
+        && userId == uid()
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['displayName', 'phone', 'avatarUrl', 'preferredLanguage']);
+
+      // La desactivación/eliminación y los roles van por backend.
+      allow delete: if false;
+    }
+
+    // ==================================================================
+    // SCHOOLS — institución (creación/eliminación solo por backend)
+    // ==================================================================
+    match /schools/{schoolId} {
+      allow read: if isSuperAdmin()
+        || (isActive() && userSchool() == schoolId && hasPermission('schools:read'));
+
+      // El school admin puede actualizar la configuración de su institución
+      // (campos de settings/config), nunca identidad legal ni suscripción.
+      allow update: if isActive() && userSchool() == schoolId
+        && hasPermission('settings:manage')
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['name', 'address', 'phone', 'email', 'logoUrl',
+                       'academicConfig', 'financialConfig', 'fiscalConfig', 'updatedAt']);
+
+      allow create: if false;
+      allow delete: if false;
+
+      // --------------------------------------------------------------
+      // Subcolecciones institucionales (aislamiento por ruta)
+      // --------------------------------------------------------------
+
+      match /students/{studentId} {
+        allow read: if inSchool(schoolId) && (
+          hasPermission('students:read')
+          || isSelfStudent(schoolId, studentId)
+          || isGuardianOf(schoolId, studentId)
+        );
+        allow create: if inSchool(schoolId) && hasPermission('students:create');
+        allow update: if inSchool(schoolId) && hasPermission('students:update');
+        allow delete: if inSchool(schoolId) && hasPermission('students:delete');
+      }
+
+      match /guardians/{guardianId} {
+        allow read: if inSchool(schoolId) && hasPermission('guardians:read');
+        allow create: if inSchool(schoolId) && hasPermission('guardians:create');
+        allow update: if inSchool(schoolId) && hasPermission('guardians:update');
+        allow delete: if inSchool(schoolId) && hasPermission('guardians:delete');
+      }
+
+      match /enrollments/{enrollmentId} {
+        allow read: if inSchool(schoolId) && (
+          hasPermission('enrollments:read')
+          || isSelfStudent(schoolId, resource.data.studentId)
+          || isGuardianOf(schoolId, resource.data.studentId)
+        );
+        allow create: if inSchool(schoolId) && hasPermission('enrollments:create');
+        allow update: if inSchool(schoolId) && hasPermission('enrollments:update');
+        allow delete: if inSchool(schoolId) && hasPermission('enrollments:delete');
+      }
+
+      match /teachers/{teacherId} {
+        allow read: if inSchool(schoolId) && hasPermission('teachers:read');
+        allow create: if inSchool(schoolId) && hasPermission('teachers:create');
+        allow update: if inSchool(schoolId) && hasPermission('teachers:update');
+        allow delete: if inSchool(schoolId) && hasPermission('teachers:delete');
+      }
+
+      match /staff/{staffId} {
+        allow read: if inSchool(schoolId) && hasPermission('staff:read');
+        allow create: if inSchool(schoolId) && hasPermission('staff:create');
+        allow update: if inSchool(schoolId) && hasPermission('staff:update');
+        allow delete: if inSchool(schoolId) && hasPermission('staff:delete');
+      }
+
+      match /academicYears/{academicYearId} {
+        allow read: if inSchool(schoolId) && hasPermission('academic:read');
+        allow write: if inSchool(schoolId) && hasPermission('academic:manage');
+      }
+
+      match /periods/{periodId} {
+        allow read: if inSchool(schoolId) && hasPermission('academic:read');
+        allow write: if inSchool(schoolId) && hasPermission('academic:manage');
+      }
+
+      match /grades/{gradeId} {
+        allow read: if inSchool(schoolId) && hasPermission('academic:read');
+        allow write: if inSchool(schoolId) && hasPermission('academic:manage');
+      }
+
+      match /sections/{sectionId} {
+        allow read: if inSchool(schoolId) && hasPermission('academic:read');
+        allow write: if inSchool(schoolId) && hasPermission('academic:manage');
+      }
+
+      match /subjects/{subjectId} {
+        allow read: if inSchool(schoolId) && hasPermission('academic:read');
+        allow write: if inSchool(schoolId) && hasPermission('academic:manage');
+      }
+
+      match /teacherAssignments/{assignmentId} {
+        allow read: if inSchool(schoolId) && hasPermission('academic:read');
+        allow write: if inSchool(schoolId) && hasPermission('academic:manage');
+      }
+
+      match /schedules/{scheduleId} {
+        allow read: if inSchool(schoolId) && (
+          hasPermission('schedules:read')
+          || userRole() == 'STUDENT'
+          || userRole() == 'GUARDIAN'
+        );
+        allow write: if inSchool(schoolId) && hasPermission('schedules:manage');
+      }
+
+      match /attendance/{attendanceId} {
+        allow read: if inSchool(schoolId) && (
+          hasPermission('attendance:read')
+          || isSelfStudent(schoolId, resource.data.studentId)
+          || isGuardianOf(schoolId, resource.data.studentId)
+          || teachesSection(schoolId, resource.data.sectionId)
+        );
+        // Un docente solo registra asistencia de sus propias secciones;
+        // otros roles con el permiso (secretaría, administración) cubren toda la escuela.
+        allow create: if inSchool(schoolId) && hasPermission('attendance:write')
+          && (userRole() != 'TEACHER' || teachesSection(schoolId, request.resource.data.sectionId));
+        allow update: if inSchool(schoolId) && hasPermission('attendance:write')
+          && (userRole() != 'TEACHER' || teachesSection(schoolId, request.resource.data.sectionId));
+        allow delete: if inSchool(schoolId) && hasPermission('attendance:write')
+          && (userRole() != 'TEACHER' || teachesSection(schoolId, resource.data.sectionId));
+      }
+
+      match /evaluations/{evaluationId} {
+        allow read: if inSchool(schoolId) && (
+          hasPermission('evaluations:read')
+          || userRole() == 'STUDENT'
+          || userRole() == 'GUARDIAN'
+        );
+        allow write: if inSchool(schoolId) && hasPermission('evaluations:manage');
+      }
+
+      match /gradesRecords/{recordId} {
+        allow read: if inSchool(schoolId) && (
+          hasPermission('grades:read')
+          || isSelfStudent(schoolId, resource.data.studentId)
+          || isGuardianOf(schoolId, resource.data.studentId)
+          || teachesSection(schoolId, resource.data.sectionId)
+        );
+        // Igual que asistencia: un docente solo califica sus propias secciones.
+        allow create: if inSchool(schoolId) && hasPermission('grades:write')
+          && (userRole() != 'TEACHER' || teachesSection(schoolId, request.resource.data.sectionId));
+        allow update: if inSchool(schoolId) && hasPermission('grades:write')
+          && (userRole() != 'TEACHER' || teachesSection(schoolId, request.resource.data.sectionId));
+        allow delete: if inSchool(schoolId) && hasPermission('grades:write')
+          && (userRole() != 'TEACHER' || teachesSection(schoolId, resource.data.sectionId));
+      }
+
+      // ---- Finanzas (datos sensibles: roles financieros y tutores) ----
+      match /feeConcepts/{conceptId} {
+        allow read: if inSchool(schoolId) && hasPermission('finance:read');
+        allow write: if inSchool(schoolId) && hasPermission('finance:manage');
+      }
+
+      match /studentCharges/{chargeId} {
+        allow read: if inSchool(schoolId) && (
+          hasPermission('finance:read')
+          || isGuardianOf(schoolId, resource.data.studentId)
+        );
+        allow create: if inSchool(schoolId) && hasPermission('finance:manage');
+        allow update: if inSchool(schoolId) && hasPermission('finance:manage');
+        allow delete: if inSchool(schoolId) && hasPermission('finance:manage');
+      }
+
+      match /payments/{paymentId} {
+        allow read: if inSchool(schoolId) && (
+          hasPermission('payments:read')
+          || isGuardianOf(schoolId, resource.data.studentId)
+        );
+        allow create: if inSchool(schoolId) && hasPermission('payments:create');
+        allow update: if inSchool(schoolId) && hasPermission('payments:create');
+        // Inmutabilidad financiera: no se eliminan pagos, se anulan.
+        allow delete: if false;
+      }
+
+      match /invoices/{invoiceId} {
+        allow read: if inSchool(schoolId) && (
+          hasPermission('invoices:read')
+          || isGuardianOf(schoolId, resource.data.studentId)
+        );
+        allow write: if inSchool(schoolId) && hasPermission('invoices:manage');
+      }
+
+      match /electronicInvoices/{eInvoiceId} {
+        allow read: if inSchool(schoolId) && hasPermission('invoices:read');
+        allow write: if inSchool(schoolId) && hasPermission('invoices:manage');
+      }
+
+      match /creditNotes/{creditNoteId} {
+        allow read: if inSchool(schoolId) && (
+          hasPermission('invoices:read')
+          || isGuardianOf(schoolId, resource.data.studentId)
+        );
+        allow write: if inSchool(schoolId) && hasPermission('invoices:manage');
+      }
+
+      // ---- Documentos (expedientes: propiedad + permisos) ----
+      match /documents/{documentId} {
+        allow read: if inSchool(schoolId) && (
+          hasPermission('documents:read')
+          || (resource.data.studentId != null
+              && (isSelfStudent(schoolId, resource.data.studentId)
+                  || isGuardianOf(schoolId, resource.data.studentId)))
+        );
+        allow create: if inSchool(schoolId) && hasPermission('documents:upload');
+        allow update: if inSchool(schoolId) && hasPermission('documents:upload');
+        allow delete: if inSchool(schoolId) && hasPermission('documents:delete');
+      }
+
+      // ---- Comunicación ----
+      match /announcements/{announcementId} {
+        allow read: if inSchool(schoolId) && hasPermission('announcements:read');
+        allow create: if inSchool(schoolId) && hasPermission('announcements:create');
+        allow update: if inSchool(schoolId) && hasPermission('announcements:manage');
+        allow delete: if inSchool(schoolId) && hasPermission('announcements:manage');
+      }
+
+      match /notifications/{notificationId} {
+        allow read: if inSchool(schoolId) && resource.data.userId == uid();
+        allow create: if inSchool(schoolId) && hasPermission('notifications:send');
+        allow update: if inSchool(schoolId) && resource.data.userId == uid();
+        allow delete: if inSchool(schoolId) && resource.data.userId == uid();
+      }
+
+      // ---- Auditoría institucional (append-only; escritura solo backend) ----
+      match /auditLogs/{auditId} {
+        allow read: if isSuperAdmin()
+          || (isActive() && userSchool() == schoolId && hasPermission('audit:read'));
+        allow write: if false;
+      }
+    }
+
+    // ==================================================================
+    // AUDIT LOGS GLOBALES — acciones de super administrador (solo lectura)
+    // ==================================================================
+    match /auditLogs/{auditId} {
+      allow read: if isSuperAdmin();
+      allow write: if false;
+    }
+  }
+}

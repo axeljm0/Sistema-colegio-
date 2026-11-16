@@ -1,0 +1,24 @@
+# Dependencias
+node_modules/
+**/node_modules/
+
+# Caché local (npm y emuladores) redirigida al workspace en entornos sandbox
+.npm-cache/
+.emulators/
+
+# Firebase emuladores y logs
+firebase-debug.log
+.firebase/
+ui-debug.log
+*.local
+
+# Configuración local con secretos (NO versionar)
+public/firebase-config.js
+functions/.env
+.env
+
+# Artefactos
+dist/
+build/
+*.log
+.DS_Store

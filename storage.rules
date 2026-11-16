@@ -1,0 +1,135 @@
+rules_version = '2';
+
+// ============================================================================
+// Axverse School Management System — Storage Security Rules
+// ----------------------------------------------------------------------------
+// Rutas: schools/{schoolId}/{categoria}/{archivo}
+//   - logos/{archivo}     : logotipo institucional
+//   - avatars/{userId}/...: avatar de usuario
+//   - documents/{...}     : expedientes y documentación
+//   - exports/{archivo}   : reportes/exportaciones
+//
+// Se validan identidad, institución, rol, permisos y propiedad usando el
+// mismo modelo que Firestore (lectura del documento users/{uid}).
+// ============================================================================
+
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    // ------------------------- Helpers -------------------------
+    function signedIn() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function uid() {
+      return request.auth.uid;
+    }
+
+    function currentUser() {
+      return firestore.get(/databases/(default)/documents/users/$(uid()));
+    }
+
+    function userData() {
+      return currentUser().data;
+    }
+
+    function userRole() {
+      return userData().role;
+    }
+
+    function userSchool() {
+      return userData().schoolId;
+    }
+
+    function isActive() {
+      return signedIn() && userData().status == 'ACTIVE';
+    }
+
+    function isSuperAdmin() {
+      return isActive() && userRole() == 'SUPER_ADMIN';
+    }
+
+    function hasPermission(perm) {
+      return isActive() && (
+        userData().permissions.hasAny(['*']) ||
+        userData().permissions.hasAny([perm])
+      );
+    }
+
+    function inSchool(schoolId) {
+      return isSuperAdmin() || (isActive() && userSchool() == schoolId);
+    }
+
+    function isGuardianOf(schoolId, studentId) {
+      return isActive()
+        && firestore.get(/databases/(default)/documents/schools/$(schoolId)/students/$(studentId)).data.guardianIds.hasAny([uid()]);
+    }
+
+    function isSelfStudent(schoolId, studentId) {
+      return isActive()
+        && firestore.get(/databases/(default)/documents/schools/$(schoolId)/students/$(studentId)).data.userId == uid();
+    }
+
+    // Tipos MIME permitidos por categoría.
+    function isImage() {
+      return request.resource.contentType.matches('image/(png|jpeg|jpg|webp|gif|svg\\+xml)');
+    }
+
+    function isDocumentType() {
+      return request.resource.contentType.matches(
+        '(application/pdf|application/msword|application/vnd\\.openxmlformats-officedocument\\.wordprocessingml\\.document|application/vnd\\.ms-excel|application/vnd\\.openxmlformats-officedocument\\.spreadsheetml\\.sheet|text/plain|text/csv|image/(png|jpeg|jpg|webp))'
+      );
+    }
+
+    function within(sizeLimit) {
+      return request.resource.size < sizeLimit;
+    }
+
+    // ------------------------- Logotipo -------------------------
+    match /schools/{schoolId}/logos/{file} {
+      allow read: if inSchool(schoolId);
+      allow write: if inSchool(schoolId)
+        && (hasPermission('settings:manage'))
+        && isImage()
+        && within(5 * 1024 * 1024);
+    }
+
+    // ------------------------- Avatares -------------------------
+    match /schools/{schoolId}/avatars/{userId}/{file} {
+      allow read: if inSchool(schoolId);
+      allow write: if inSchool(schoolId)
+        && (uid() == userId || hasPermission('users:update'))
+        && isImage()
+        && within(2 * 1024 * 1024);
+    }
+
+    // ------------------------- Documentos -------------------------
+    // El nombre del archivo debe incluir el studentId cuando es un
+    // expediente de estudiante (pattern: .../{studentId}/{fileName}).
+    match /schools/{schoolId}/documents/{studentId}/{file} {
+      allow read: if inSchool(schoolId) && (
+        hasPermission('documents:read')
+        || (studentId != '_school'
+            && (isSelfStudent(schoolId, studentId) || isGuardianOf(schoolId, studentId)))
+      );
+      allow write: if inSchool(schoolId)
+        && hasPermission('documents:upload')
+        && isDocumentType()
+        && within(25 * 1024 * 1024);
+      allow delete: if inSchool(schoolId) && hasPermission('documents:delete');
+    }
+
+    // ------------------------- Exportaciones -------------------------
+    match /schools/{schoolId}/exports/{file} {
+      allow read: if inSchool(schoolId)
+        && (hasPermission('reports:read') || hasPermission('invoices:read'));
+      allow write: if inSchool(schoolId)
+        && (hasPermission('reports:read') || hasPermission('invoices:manage'));
+    }
+
+    // Denegación explícita de cualquier otra ruta.
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
